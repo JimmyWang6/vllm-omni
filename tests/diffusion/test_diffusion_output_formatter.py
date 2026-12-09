@@ -118,6 +118,7 @@ def test_formatter_preserves_single_video_audio_actions_and_metadata(
             output=None,
             stage_durations={"execute": 1.25},
             peak_memory_mb=321.0,
+            peak_memory_allocated_mb=123.0,
         ),
         output_data={"raw": "output"},
         postprocess_output=postprocess_output,
@@ -141,6 +142,7 @@ def test_formatter_preserves_single_video_audio_actions_and_metadata(
     }
     assert result.stage_durations == {"execute": 1.25}
     assert result.peak_memory_mb == 321.0
+    assert result.peak_memory_allocated_mb == 123.0
     assert result.metrics == {
         "image_num": 1,
         "resolution": 512,
@@ -507,7 +509,7 @@ def test_format_empty_diffusion_outputs_preserves_custom_output() -> None:
     assert result.finished is False
 
 
-@pytest.mark.parametrize("key", ["segmentation", "video_segmentation", "video_depth"])
+@pytest.mark.parametrize("key", ["segmentation", "video_segmentation", "video_depth", "video_bodies"])
 def test_formatter_routes_segmentation_payload_to_multimodal_output(
     monkeypatch: pytest.MonkeyPatch,
     key: str,

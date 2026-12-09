@@ -261,6 +261,14 @@ computing different requests.
 `step_scheduler()`; completed requests run `post_decode()`. The scheduler keeps
 only lifecycle and progress metadata—it does not hold model tensors.
 
+By default each runner call advances one denoise step. A runner subclass may
+opt in to chunk-step grouping; the AR runner does. It then advances a lone
+streaming request whose pipeline declares `supports_chunk_step_grouping`
+through the penultimate step of its chunk in one call. Later steps reuse the
+cached request without admission or connector work. The final step runs in
+the next call, so the scheduler can process interactions before the chunk
+boundary. A one-step chunk finishes in its first call.
+
 **Step mode is also the path for streaming diffusion output**. Enabling
 `streaming_output` turns on step execution if needed. Chunk-capable pipelines
 can emit intermediate outputs through the same request stream; final-only step
@@ -406,6 +414,19 @@ The runner owns long-lived model-side state:
 This split keeps infrastructure out of model pipelines. A pipeline receives a
 request batch or step state and performs model work; it should not inspect
 engine queues or change scheduler state.
+
+Diffusion outputs report peak reserved device memory in `peak_memory_mb` and
+peak allocated device memory in `peak_memory_allocated_mb`, both in MiB.
+The runner samples both counters in the same allocator reset window on the
+primary worker, and the returned `peak_memory_mb` can reflect a higher
+reserved-memory peak reported by the pipeline. Requests executed in the same
+request-mode batch can report the same peaks.
+
+In step mode, the worker resets the counters when admitting new requests with
+no cached active request state. The window can span multiple scheduling
+batches. If request B joins while request A is still active, B can report peaks
+reached before it was admitted. Step execution carries both maxima through to
+the finished request.
 
 ## Lifecycle and cleanup
 

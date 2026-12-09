@@ -362,20 +362,19 @@ class _InterruptingStepPipeline(_StepPipeline):
 
 
 class _FakePeakMemoryPlatform:
-    def __init__(self, reserved_mb: list[float]):
-        self._reserved_mb = reserved_mb
+    def __init__(self, reserved_mb: list[float], allocated_mb: list[float]):
+        self._reserved_mb = iter(reserved_mb)
+        self._allocated_mb = iter(allocated_mb)
         self.reset_calls = 0
 
     def reset_peak_memory_stats(self):
         self.reset_calls += 1
 
     def max_memory_reserved(self):
-        index = min(self.reset_calls - 1, len(self._reserved_mb) - 1)
-        return int(self._reserved_mb[index] * 1024**2)
+        return int(next(self._reserved_mb) * 1024**2)
 
     def max_memory_allocated(self):
-        index = min(self.reset_calls - 1, len(self._reserved_mb) - 1)
-        return int((self._reserved_mb[index] - 100) * 1024**2)
+        return int(next(self._allocated_mb) * 1024**2)
 
     def is_available(self) -> bool:
         return True
@@ -1162,6 +1161,10 @@ class TestRunner:
         """The first step admits the new request; every further step of the chunk is a cached-request continuation."""
         runner = self._make_grouping_runner(_ThreeStepChunkPipeline(), grouping=True)
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+        received = []
+        runner.kv_transfer_manager = SimpleNamespace(
+            receive_multi_kv_cache_distributed=lambda req, **kwargs: received.append(req.request_id)
+        )
         seen = []
         original_core = DiffusionModelRunner._execute_stepwise_core
 
@@ -1171,10 +1174,16 @@ class TestRunner:
 
         monkeypatch.setattr(DiffusionModelRunner, "_execute_stepwise_core", recording_core)
 
-        first = runner.execute_stepwise(_make_scheduler_output(_make_step_request(4), finished_req_ids={"old"}))
+        wave = _make_scheduler_output(_make_step_request(4), finished_req_ids={"old"})
+        wave.kv_transfer_request_ids = {"req-1"}
+        wave.kv_required_request_ids = {"req-1"}
+        wave.kv_prefetch_request_ids = {"next"}
+        wave.kv_finished_request_ids = {"old"}
+        first = runner.execute_stepwise(wave)
 
         assert first.get_request_output("req-1").result is None
         assert runner.pipeline.prepare_calls == 1
+        assert received == ["req-1"]
         assert len(seen) == 2
         assert [n.request_id for n in seen[0].scheduled_new_reqs] == ["req-1"]
         continuation = seen[1]
@@ -1182,6 +1191,9 @@ class TestRunner:
         assert continuation.scheduled_cached_reqs.request_ids == ["req-1"]
         assert continuation.finished_req_ids == set()
         assert continuation.kv_prefetch_job is None and continuation.kv_connector_metadata is None
+        assert continuation.kv_transfer_request_ids == set() and continuation.kv_required_request_ids is None
+        assert continuation.kv_prefetch_request_ids == set() and continuation.kv_finished_request_ids == set()
+        assert continuation.step_resumes == {} and continuation.interaction_boundaries == {}
         assert continuation.step_id == seen[0].step_id
 
     def test_ar_runner_grouped_steps_see_the_same_inputs_as_per_step_calls(self, monkeypatch):
@@ -1247,6 +1259,23 @@ class TestRunner:
         ar.od_config.streaming_output = False
         assert ar._groups_chunk_steps(one) is False  # not without streaming output
 
+    def test_main_runner_groups_chunk_steps_for_a_subclass_that_opts_in(self, monkeypatch):
+        """The grouping loop lives in the main runner; a subclass only sets the opt-in flag."""
+
+        class _OptInRunner(DiffusionModelRunner):
+            _chunk_step_grouping = True
+
+        runner = _make_runner(runner_cls=_OptInRunner)
+        runner.od_config.streaming_output = True
+        runner.pipeline = _ThreeStepChunkPipeline()
+        runner.pipeline.supports_chunk_step_grouping = True
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+
+        first = runner.execute_stepwise(_make_scheduler_output(_make_step_request(4)))
+
+        assert first.get_request_output("req-1").result is None
+        assert runner.pipeline.denoise_calls == 2
+
     def test_stepwise_output_includes_stage_and_peak_metrics(self, monkeypatch):
         runner = _make_runner()
         runner.pipeline = _ProfilingStepPipeline()
@@ -1287,6 +1316,7 @@ class TestRunner:
         assert output.finished is True
         assert output.result is not None
         assert output.result.peak_memory_mb == 2
+        assert output.result.peak_memory_allocated_mb == 1
         assert output.result.stage_durations == {
             "QwenImagePipeline.text_encoder.forward": 1.0,
             "QwenImagePipeline.diffuse": 4.0,
@@ -1297,7 +1327,7 @@ class TestRunner:
     def test_carries_peak_memory_across_stepwise_request_lifecycle(self, monkeypatch):
         runner = _make_runner()
         req = _make_step_request()
-        fake_platform = _FakePeakMemoryPlatform([1500.0, 1200.0])
+        fake_platform = _FakePeakMemoryPlatform([1500.0, 1200.0], [1400.0, 1100.0])
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
         monkeypatch.setattr(model_runner_module, "current_omni_platform", fake_platform)
 
@@ -1311,6 +1341,53 @@ class TestRunner:
         assert second_output.finished is True
         assert second_output.result is not None
         assert second_output.result.peak_memory_mb == pytest.approx(1500.0)
+        assert second_output.result.peak_memory_allocated_mb == pytest.approx(1400.0)
+        assert fake_platform.reset_calls == 1
+
+    def test_stepwise_late_admission_shares_allocator_peak_window(self, monkeypatch):
+        runner = _make_runner()
+        step_memory_mib = iter([(1500, 1400), (1200, 1100), (1300, 1000)])
+        window_samples = []
+        denoise_step = runner.pipeline.denoise_step
+
+        def denoise_with_memory_sample(input_batch, **kwargs):
+            window_samples.append(next(step_memory_mib))
+            return denoise_step(input_batch, **kwargs)
+
+        fake_platform = SimpleNamespace(
+            is_available=lambda: True,
+            reset_peak_memory_stats=MagicMock(side_effect=window_samples.clear),
+            max_memory_reserved=lambda: max(reserved for reserved, _ in window_samples) * 1024**2,
+            max_memory_allocated=lambda: max(allocated for _, allocated in window_samples) * 1024**2,
+        )
+        monkeypatch.setattr(runner.pipeline, "denoise_step", denoise_with_memory_sample)
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+        monkeypatch.setattr(model_runner_module, "current_omni_platform", fake_platform)
+
+        first = runner.execute_stepwise(_make_scheduler_output(_make_step_request()))
+        assert not first.get_request_output("req-1").finished
+        fake_platform.reset_peak_memory_stats.assert_called_once()
+
+        second = runner.execute_stepwise(
+            DiffusionSchedulerOutput(
+                step_id=1,
+                scheduled_new_reqs=[NewRequestData(request_id="req-2", req=_make_engine_request("req-2"))],
+                scheduled_cached_reqs=CachedRequestData(request_ids=["req-1"]),
+                finished_req_ids=set(),
+                num_running_reqs=2,
+                num_waiting_reqs=0,
+            )
+        )
+        assert not second.get_request_output("req-2").finished
+        third = runner.execute_stepwise(_make_cached_scheduler_output(request_id="req-2", step_id=2))
+
+        fake_platform.reset_peak_memory_stats.assert_called_once()
+        for output in (second.get_request_output("req-1"), third.get_request_output("req-2")):
+            assert output.finished
+            assert output.result is not None
+            assert output.result.error is None
+            assert output.result.peak_memory_mb == 1500.0
+            assert output.result.peak_memory_allocated_mb == 1400.0
 
     def test_rejects_multi_request_step_batch(self):
         runner = _make_runner()
@@ -1594,6 +1671,14 @@ class _RecordingLoRAManager:
 def _make_step_worker(lora_manager=None, *, expected_output=None):
     """Build a bare DiffusionWorker primed for execute_stepwise tests."""
     worker = object.__new__(DiffusionWorker)
+    worker.rank = 0
+    worker.od_config = SimpleNamespace(
+        model="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+        quantization_config="fp8",
+        dtype="bfloat16",
+        num_gpus=1,
+        parallel_config="usp1",
+    )
     worker.lora_manager = lora_manager
     worker._step_lora_state = {}
     output = expected_output if expected_output is not None else RunnerOutput(request_id="req-1")
