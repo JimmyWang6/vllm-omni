@@ -21,6 +21,7 @@ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
+from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.omni_config import VllmOmniConfig
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.stage_config import StageConfig, StageType
@@ -306,7 +307,8 @@ def test_process_single_result_accepts_scalar_pooling_output(mocker):
             finished=True,
             final_output_type="latent",
             stage_durations={},
-            peak_memory_mb=0.0,
+            peak_memory_mb=256.0,
+            peak_memory_allocated_mb=123.5,
         ),
     )
 
@@ -316,6 +318,8 @@ def test_process_single_result_accepts_scalar_pooling_output(mocker):
     assert base.prom_metrics.request_succeeded.call_args.kwargs["finished_reason"] == "stop"
     assert output is not None
     assert output.outputs == [pooling_output]
+    assert output.peak_memory_mb == 256.0
+    assert output.peak_memory_allocated_mb == 123.5
 
 
 @pytest.mark.parametrize("typed", [False, True], ids=["legacy", "typed"])
@@ -751,6 +755,28 @@ async def test_async_omni_stops_on_final_stage_finished(monkeypatch: pytest.Monk
         "req-1-stage2-final",
     ]
     assert "req-1" not in app.request_states
+
+
+@pytest.mark.parametrize(
+    ("cli_enabled", "stage_enabled"),
+    [(False, True), (True, False)],
+)
+@pytest.mark.parametrize("typed", [False, True], ids=["legacy", "typed"])
+def test_execution_summary_follows_resolved_stage_config(monkeypatch, tmp_path, cli_enabled, stage_enabled, typed):
+    engine = FakeAsyncOmniEngine(stage_metadata=DIFFUSION_ONLY_META)
+    if typed:
+        engine.stage_configs = StageConfigFactory.create_typed_default_diffusion(
+            str(tmp_path), {"enable_execution_summary": stage_enabled}
+        ).stage_configs
+    else:
+        engine.stage_configs[0].engine_args.enable_execution_summary = stage_enabled
+    _patch_engine(monkeypatch, engine)
+
+    app = AsyncOmni("dummy-model", enable_execution_summary=cli_enabled)
+    try:
+        assert app.enable_execution_summary is stage_enabled
+    finally:
+        app.shutdown()
 
 
 @pytest.mark.asyncio

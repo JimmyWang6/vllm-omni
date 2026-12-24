@@ -70,12 +70,14 @@ def split_diffusion_output_by_request(
             finished=result.finished,
             stage_durations=result.stage_durations,
             peak_memory_mb=result.peak_memory_mb,
+            peak_memory_allocated_mb=result.peak_memory_allocated_mb,
             chunk_index=result.chunk_index,
             total_chunks=result.total_chunks,
             started_event_ids=result.started_event_ids,
             active_event_ids=result.active_event_ids,
             completed_event_ids=result.completed_event_ids,
             coalesced_event_ids=result.coalesced_event_ids,
+            execution_facts=result.execution_facts,
         )
         for idx in range(req.num_reqs)
     ]
